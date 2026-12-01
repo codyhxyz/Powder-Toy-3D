@@ -433,7 +433,9 @@ pass; a new one of that size gets a line here. Details are in the files named.
   (`src/shaders/v2.js` header, `src/shaders/v2/columns.js`).
 - **A fixed 60 Hz tick spread over frames.** A tick is recorded in six stages while the frame's 10 ms physics budget
   lasts, and the rest goes on next frame, so a heavy tick slows game time instead of stretching a frame
-  (`TICK_STAGES` in `src/v2/physics.js`; Minecraft-style bounded catch-up in `src/v2/host.js`).
+  (`TICK_STAGES` in `src/v2/physics.js`; Minecraft-style bounded catch-up in `src/v2/host.js`). The budget shrinks
+  to what the frame's drawing leaves whenever that keeps the frame inside a display refresh: a heavy view slows the
+  world, not the frame rate.
 - **Big maps simulate a window, not the map.** Only a 128³ window around you is simulated. The whole map stays on the
   GPU at full cell detail for drawing (Minecraft 1.18's separate simulation and render distances;
   `docs/seamless-world.md`).

@@ -180,7 +180,9 @@ export class GpuTiming {
             dropped?.register(enc, record, record.token);
           }
           const name = this.scope || descriptor.label || `(unlabelled ${kind})`;
-          const pass = { name, kind, phase: 'other', epoch: this._epoch, error: null, index: null };
+          // owner: set by a pass listener that claims the pass's time (the physics governor marks its stages'
+          // passes, v2/host.js), carried to the landed frame so its busy time can be read without them
+          const pass = { name, kind, phase: 'other', owner: null, epoch: this._epoch, error: null, index: null };
           this.onPass?.(pass);
           for (const fn of this._passListeners) fn(pass);
           record.passes.push(pass);
@@ -377,7 +379,7 @@ export class GpuTiming {
       const timed = records.filter(p => !p.error);
       const first = timed.reduce((v, p) => v === null || p.begin < v ? p.begin : v, null);
       const passes = records.map(p => ({
-        name: p.name, kind: p.kind, phase: p.phase, error: p.error,
+        name: p.name, kind: p.kind, phase: p.phase, owner: p.owner, error: p.error,
         start: p.error ? null : Number(p.begin - first) / 1e6,
         gpu: p.error ? null : Number(p.end - p.begin) / 1e6,
       }));

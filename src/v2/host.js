@@ -1,3 +1,6 @@
+import { busyMs } from '../gpu/timing.js';
+import { AUTO_RES } from '../gfx/autoResolution.js';
+
 // Native host clock. Minecraft-style bounded catch-up: lag dilates game time
 // instead of recording an unbounded burst. Guests never own this clock.
 export const HOST_HZ = 60;
@@ -146,8 +149,9 @@ export function tickCounter() {
   return since;
 }
 
-// The physics time governor: physics may take PHYSICS_BUDGET_MS of the GPU's time a frame (at most its
-// share of a 60 Hz frame's wall time), and a tick is recorded a stage at a time (v2/physics.js
+// The physics time governor: physics may take PHYSICS_BUDGET_MS of the GPU's time a frame (at most that
+// share of a 60 Hz frame's wall time, and less while drawing is heavy: below), and a tick is recorded a
+// stage at a time (v2/physics.js
 // TICK_STAGES), so an expensive tick spreads over frames instead of stretching one: the frame rate holds
 // and game time slows (The Powder Toy's and Minecraft's lag: the world slows, the screen keeps moving),
 // never more ticks to catch up. Each frame earns its budget as credit into a bank of BANK_FRAMES budgets
@@ -162,8 +166,30 @@ export function tickCounter() {
 // frame (~30 ms each, 2026-10-25) and a quiet world ran 3 ticks a second; timestamps of empty passes
 // came back out of order on Metal. Without timestamp queries nothing is priced, and the frame's due
 // ticks are recorded whole, as before the governor.
+//
+// Physics gives way to drawing (the user's rule, 2026-10-25: in a heavy view the world slows, not the frame
+// rate). A frame's GPU time is its drawing plus the stages it records, and the display shows a frame every
+// refresh or every second one, nothing between: 17 ms of GPU work is 30 fps. So a frame's budget is what its
+// drawing leaves of the display interval the two can meet,
+//   min(PHYSICS_BUDGET_MS, n × FRAME_MS − FRAME_HEADROOM_MS − drawing)
+// with n the fewest refreshes that still leave room for the costliest stage. A stage is recorded whole, so a
+// budget under it buys no frame rate: the frame that records it runs over anyway, and the world would slow
+// for nothing. Drawing light: the whole budget, as before this rule. Drawing that fits a refresh beside part
+// of a tick: the tick spreads over frames and 60 fps holds (before, the frame ran over: 30 fps, and half the
+// ticks). Drawing past a refresh: n = 2, a 30 fps frame's room.
+// Drawing's cost is each landed frame's GPU busy time less that of its physics passes (gpu/timing.js busyMs;
+// run() marks them PHYSICS_PASS), a running value as the stages' costs are. It lands 1–3 frames late, and
+// only while the frame's passes are timed (app.js gpu.timing.background). None for DRAW_STALE_S (timing off,
+// a parked page): the whole budget.
 export const PHYSICS_BUDGET_MS = 10;
-const PHYSICS_SHARE = PHYSICS_BUDGET_MS * HOST_HZ / 1000;   // of wall time
+const FRAME_MS = 1000 / HOST_HZ;   // the display interval the app paces frames to (gfx/pacing.js MAX_FPS, the same 60)
+// A frame's GPU time its passes' timestamps don't hold (the compositor's present, the gaps between
+// submissions): a frame 15.8 ms busy held 60 fps on the M5 (the Lab, 2026-11-16), 0.9 ms short of the
+// refresh; this is a little more room than that frame had.
+const FRAME_HEADROOM_MS = 1.5;
+const DRAW_STALE_S = 1;    // s since a frame's times last landed past which drawing's cost is unknown (AUTO_RES.STALE's second)
+const DRAW_WALLS = 4;      // frame intervals kept to judge a landed time by (times land 1–3 frames late)
+export const PHYSICS_PASS = 'physics';   // the owner of a stage's timed passes (gpu/timing.js pass.owner)
 const BANK_FRAMES = 2;   // the credit kept is this many frames' budgets at most: a quiet spell banks no burst
 const COST_RISE = 0.5;   // a new sample's weight in a stage's running cost when it costs more (a blast starting)...
 const COST_FALL = 0.2;   // ...and when it costs less
@@ -178,7 +204,20 @@ export function createPhysicsGovernor(gpu) {
   let credit = 0, spent = 0, queries = null, resolved = null, slots = 0, last = [];
   let own = [];        // this frame's stages on our timestamps: { stage, slots }
   let profiled = [];   // stages on the profiler's: { stage, passes }, until their frame's times land
+  let budget = PHYSICS_BUDGET_MS;   // this frame's
+  let draw = null, drawAge = 0;     // drawing's running GPU cost a frame, ms (null: unknown); s since a frame's times landed
+  const walls = [];                 // the latest frame intervals, ms
   const costOf = (stage) => cost.get(stage) ?? 0;
+  // what drawing leaves this frame (the rule above)
+  const frameBudget = () => {
+    if (draw === null) return PHYSICS_BUDGET_MS;
+    let stage = 0;
+    for (const c of cost.values()) stage = Math.max(stage, c);
+    // (a stage past the whole budget runs alone whatever the frame holds: room for a budget is all it can ask)
+    const room = Math.min(stage, PHYSICS_BUDGET_MS);
+    const refreshes = Math.max(1, Math.ceil((draw + room + FRAME_HEADROOM_MS) / FRAME_MS));
+    return Math.min(PHYSICS_BUDGET_MS, refreshes * FRAME_MS - FRAME_HEADROOM_MS - draw);
+  };
   const learn = (stage, ms) => {
     last.push([stage, ms]);
     const was = cost.get(stage);
@@ -209,17 +248,38 @@ export function createPhysicsGovernor(gpu) {
     get timed() { return timed; },
     /** A recording tick's GPU cost, ms (its stages' running costs; 0: not measured yet). */
     get ms() { let sum = 0; for (const c of cost.values()) sum += c; return sum; },
-    /** A frame of dt seconds starts: its budget into the bank (a long stage's debt carries over). */
+    /** This frame's budget, ms: PHYSICS_BUDGET_MS, or what drawing leaves of it. */
+    get budget() { return budget; },
+    /** Drawing's running GPU cost a frame, ms (null: no frame's times have landed lately). */
+    get drawMs() { return draw; },
+    /** A frame of dt seconds starts: its budget (at most that share of the frame's wall time) into the bank
+     * (a long stage's debt carries over). */
     earn(dt) {
-      const earned = Math.min(Math.max(0, dt) * 1000 * PHYSICS_SHARE, PHYSICS_BUDGET_MS);
-      credit = Math.min(credit + earned, BANK_FRAMES * PHYSICS_BUDGET_MS);
+      const s = Math.max(0, dt);
+      walls.push(s * 1000);
+      if (walls.length > DRAW_WALLS) walls.shift();
+      drawAge += s;
+      if (drawAge > DRAW_STALE_S) draw = null;
+      budget = frameBudget();
+      credit = Math.min(credit + Math.min(s * HOST_HZ, 1) * budget, BANK_FRAMES * budget);
       spent = 0;
     },
     /** Whether the frame may record `stage`: within its budget and the bank's credit, or alone (a stage
      * past a budget, once the bank holds a whole one). */
     fits(stage) {
       const c = costOf(stage);
-      return spent === 0 ? credit >= Math.min(c, PHYSICS_BUDGET_MS) : spent + c <= PHYSICS_BUDGET_MS && credit >= c;
+      return spent === 0 ? credit >= Math.min(c, budget) : spent + c <= budget && credit >= c;
+    },
+    /** A frame's GPU times landed (gpu.timing.addFrameListener's { passes, coverage }): drawing's cost
+     * from it, the frame's busy time less its physics passes'. */
+    landed({ passes, coverage }) {
+      const busy = coverage?.busyMs;
+      // No timeline, or a time no frame interval since it was drawn could hold (broken timestamps, not
+      // load: AUTO_RES.TRUST; before the first frame there is no interval, and nothing is taken).
+      if (busy == null || !(busy <= AUTO_RES.TRUST * Math.max(...walls))) return;
+      const ms = Math.max(0, busy - busyMs(passes.filter((p) => p.owner === PHYSICS_PASS)));
+      draw = draw === null ? ms : draw + (ms > draw ? COST_RISE : COST_FALL) * (ms - draw);
+      drawAge = 0;
     },
     /** Records a stage (record() returns whether it ended the tick) in passes of its own, timed, and charges it. */
     run(stage, record) {
@@ -227,7 +287,7 @@ export function createPhysicsGovernor(gpu) {
       const frame = gpu.frame, entry = { stage, slots: [], passes: [], unpriced: false };
       const profiling = !!gpu.timing?.enabled;
       frame.endPass();
-      const stop = profiling ? gpu.timing.addPassListener((p) => entry.passes.push(p)) : null;
+      const stop = profiling ? gpu.timing.addPassListener((p) => { p.owner = PHYSICS_PASS; entry.passes.push(p); }) : null;
       if (!profiling) frame.passTimer = passTimer(entry);
       credit -= costOf(stage);
       spent += costOf(stage);

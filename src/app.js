@@ -1,5 +1,5 @@
 import { emitNativeRay, isRayShape, emitHeldNativeRays, releaseHeldNativeRays } from './v2/tools.js';
-import { nativeHostSteps, nativeHostTick, nativeReadiness, viewStepClock, frameTicks, legacyStepHooks, brushPace, createPhysicsGovernor, PHYSICS_BUDGET_MS, HOST_HZ, LEGACY_STEPS_PER_TICK } from './v2/host.js';
+import { nativeHostSteps, nativeHostTick, nativeReadiness, viewStepClock, frameTicks, legacyStepHooks, brushPace, createPhysicsGovernor, HOST_HZ, LEGACY_STEPS_PER_TICK } from './v2/host.js';
 // The game (docs/webgpu.md J1 U8): the settings, the grid and its scene, the
 // UI and input, and the frame loop, on one WebGPU device (src/gpu, B1).
 //
@@ -2698,7 +2698,7 @@ const prof = createProfiler(gpu, {
     testMode: testMode ?? null, paused: !!settings.paused, pov: !!pov?.active,
     // the physics governor: game speed, its stages' GPU costs (v2/host.js)
     physics: { ticksPerSec: settings.paused || mp.isGuest ? 0 : stepRate / LEGACY_STEPS_PER_TICK, hz: HOST_HZ, stages: physicsGovernor.costs,
-      budgetMs: PHYSICS_BUDGET_MS, inFlight: !!physicsV2?.tickInFlight },
+      budgetMs: physicsGovernor.budget, drawMs: physicsGovernor.drawMs, inFlight: !!physicsV2?.tickInFlight },
     sceneTarget: post.inSize ? [...post.inSize] : null,
   }),
   buildReport: (input) => { const r = buildProfileReport(input); r.text = formatProfileReport(r); return r; },
@@ -2762,8 +2762,13 @@ const physicsGovernor = createPhysicsGovernor(gpu);   // physics' share of the G
 const autoRes = createAutoResolution();
 autoRes.enabled = !testMode || testMode === 'visual'; // intentional preview caps are not GPU slowness
 // It steers on each drawn frame's GPU busy time (gfx/autoResolution.js): timestamps stay on while it
-// adapts (gpu.timing.background, set each tick), and every frame whose times land feeds it.
-gpu.timing.addFrameListener((f) => { const ms = f.coverage?.busyMs; if (ms != null) autoRes.gpu(f.frame, ms, clock.getElapsed()); });
+// adapts (gpu.timing.background, set each tick), and every frame whose times land feeds it. The physics
+// governor reads drawing's cost from the same frames, and gives way to it (v2/host.js).
+gpu.timing.addFrameListener((f) => {
+  const ms = f.coverage?.busyMs;
+  if (ms != null) autoRes.gpu(f.frame, ms, clock.getElapsed());
+  physicsGovernor.landed(f);
+});
 post.onRead = wakeLoop;   // an eye-adaptation reading landed: the view may have more adapting to do
 
 // Screenshots: the canvas, read in the task that submitted its frame (the
@@ -3286,8 +3291,11 @@ function tick(now, renderOnly = false) {
   if (!renderOnly && renderedLast && post.settings.taa && frameDt > 0) autoRes.update(frameDt, clock.getElapsed());
   // Set before pacing's view key so a scale change always schedules a render.
   post.settings.resolutionScale = autoRes.scale;
-  // (only where it can lower the scale: under an upscaling preset, TAA on; at native nothing is timed)
-  gpu.timing.background = autoRes.enabled && !!post.settings.taa && !!post.settings.adaptive;
+  // (where it can lower the scale: under an upscaling preset, TAA on; and while this client's physics runs,
+  // whose governor gives way to drawing by the same times, at native too. Off for the tools that freeze
+  // the scale for stable timings: autoRes.enabled)
+  gpu.timing.background = autoRes.enabled
+    && ((!!post.settings.taa && !!post.settings.adaptive) || (!settings.paused && v2Active()));
   ctx.renderOnly = renderOnly;
 
   if (!renderOnly) {
