@@ -117,6 +117,16 @@ test('a packet is pieces, not one ball: clods, shards and drops, each inside the
       const c=i?u.map((x,j)=>x/l*spread[j]):[0,0,0];
       const reach=Math.hypot(...c)+L.SIZE_MAX*bitSize(shape,n)*Math.max(...axes);
       assert.ok(reach<=bound+1e-9,`shape ${shape} n ${n} stretch ${s}: ${reach} > ${bound}`);
+      // a burst of drops is inside its hull too (clumpHit's early out): the spread's ellipsoid grown by the largest drop
+      if(shape===DROP&&n>1){
+        const most=axes.map(a=>L.SIZE_MAX*bitSize(shape,n)*a),fit=Math.max(most[0]/spread[0],most[2]/spread[2]),hull=spread.map(x=>x*(1+fit));
+        // the drop's farthest point along a direction d (its support), in the hull's own units, for 8 directions
+        for(let m=0;m<8;m++){
+          const d=[rnd()*2-1,rnd()*2-1,rnd()*2-1],dl=Math.hypot(...d.map((x,j)=>x*hull[j]));
+          const far=(c[0]*d[0]+c[1]*d[1]+c[2]*d[2]+Math.hypot(...d.map((x,j)=>x*most[j])))/dl;
+          assert.ok(far<=1+1e-9,`drops n ${n} stretch ${s}: a drop reaches ${far} of its hull`);
+        }
+      }
     }
   }
   // drops and shards show the packet's whole volume; loose grit GRIT_FILL of it
@@ -125,12 +135,51 @@ test('a packet is pieces, not one ball: clods, shards and drops, each inside the
   const matter=nativeParticleWGSL();
   assert.match(matter,/for \(var i = 0; i < n; i\+\+\)/);
   assert.match(matter,/n = clamp\(i32\(r0 \* P\.scale \* focal \* P\.viewport\.y \* 0\.5 \/ \(clip\.w \* BIT_LOD_PX\)\), 1, BITS\);/,'far packets show fewer pieces');
+  // a close packet's cost: pixels off its ball leave before any piece is tried (near the eye its quad is the whole
+  // screen), a piece's own ball before its ellipsoid, the clump's axes from the vertex stage, one probe fetch a pixel
+  assert.match(matter,/if \(dot\(off, off\) >= o\.radius \* o\.radius\) \{ return miss; \}/);
+  assert.match(matter,/let fit = max\(most\.x \/ spread\.x, most\.z \/ spread\.z\);\s+let hull = spread \* \(1\.0 \+ fit\);/);
+  assert.match(matter,/if \(dot\(offBit, offBit\) >= reach \* reach\) \{ continue; \}/);
+  assert.match(matter,/let frame = clumpFrame\(o, shape\);\s+o\.ex = frame\[0\]; o\.ez = frame\[2\];/);
+  assert.equal(matter.match(/= particleProbeAt\(hit, gridNormal\)/g).length,1);
+  assert.equal(matter.match(/clumpFrame\(/g).length,2,'defined, and called by the vertex stage alone');
   assert.match(matter,/o\.radius = r0 \* clumpBound\(shape, n, stretch\);/);
   // a drop is never black: its own lit colour by at least DROP_TINT, under what it mirrors
   assert.match(matter,/let own = max\(vec3f\(DROP_TINT\), vec3f\(1\.0\) - transmission\);/);
   assert.match(matter,/color = mix\(mix\(through, diffuse\*\(ambient\+light\), own\), mirror, fresnel\) \+ specular\*light;/);
 });
 
+test('the pixel\'s ray comes from the quad\'s corners: linear across the screen, the per-pixel unprojection\'s own',()=>{
+  const wgsl=nativeParticleWGSL(),rays=nativeParticleWGSL(true);
+  for(const code of [wgsl,rays]){
+    assert.match(code,/@location\(14\) @interpolate\(linear\) ray: vec4f,/);
+    assert.match(code,/return P\.inverseModel \* \(FU\.invViewProj \* vec4f\(position\.xy \/ position\.w, 1\.0, 1\.0\)\);/);
+    assert.match(code,/let direction = normalize\(o\.ray\.xyz \/ o\.ray\.w - eye\);/);
+    assert.equal(code.match(/o\.ray = cornerRay\(o\.position\);/g).length,2,'both quads: the billboard and the whole screen');
+    assert.doesNotMatch(code,/farH/,'no unprojection at each pixel');
+  }
+  // the homogeneous far point is linear in the screen: its screen-space interpolation over a quad whose corners
+  // lie at different depths is the unprojected pixel's (a tilted billboard, a jittered projection, a moved model)
+  const c=camera(),w=720*16/9,h=720;
+  const jitter=new Matrix4().makeTranslation(0.37/w,-0.21/h,0);
+  const viewProj=jitter.multiply(c.projectionMatrix).multiply(c.matrixWorldInverse),invViewProj=viewProj.clone().invert();
+  const inverseModel=new Matrix4().makeScale(0.3,0.3,0.3).setPosition(4,-2,7).invert();
+  const cornerRay=p=>{const v=[p[0]/p[3],p[1]/p[3],1,1];
+    const m=inverseModel.clone().multiply(invViewProj).elements;return [0,1,2,3].map(r=>m[r]*v[0]+m[4+r]*v[1]+m[8+r]*v[2]+m[12+r]*v[3]);};
+  const clipOf=q=>{const e=viewProj.elements;return [0,1,2,3].map(r=>e[r]*q[0]+e[4+r]*q[1]+e[8+r]*q[2]+e[12+r]);};
+  // a quad turned from the image plane (its corners' w differ)
+  const corners=[[-1,-0.5,2],[1.2,-0.7,-1],[-0.8,1,3],[1,0.9,-2]].map(clipOf);
+  assert.ok(Math.max(...corners.map(p=>p[3]))-Math.min(...corners.map(p=>p[3]))>1);
+  const ndc=corners.map(p=>[p[0]/p[3],p[1]/p[3]]),ray=corners.map(cornerRay);
+  const eye=new Vector3(0,0,10).applyMatrix4(inverseModel);
+  for(const [a,b,g] of [[0.2,0.3,0.5],[0.7,0.1,0.2],[0.05,0.9,0.05]]){
+    // screen-space (linear) weights of the first three corners
+    const at=[0,1].map(k=>a*ndc[0][k]+b*ndc[1][k]+g*ndc[2][k]),r=[0,1,2,3].map(k=>a*ray[0][k]+b*ray[1][k]+g*ray[2][k]);
+    const far=new Vector3(at[0],at[1],1).applyMatrix4(invViewProj).applyMatrix4(inverseModel);
+    const want=far.clone().sub(eye).normalize(),got=new Vector3(r[0]/r[3],r[1]/r[3],r[2]/r[3]).sub(eye).normalize();
+    near(want.dot(got),1,1e-12);
+  }
+});
 test('zero GPU count produces zero instances, without CPU readback; idle records nothing',async()=>{
   const {g,s,a}=setup();await a.ready;
   assert.equal(a.prepareDraw(),true);assert.equal(a.draw({frame:g.frame},{width:1280,height:720}),true);

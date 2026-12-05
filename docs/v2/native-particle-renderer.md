@@ -89,6 +89,21 @@ slot overhead without modifying authoritative slot order. The soft pass is
 not depth-sorted. Neither compaction nor a performance improvement is
 claimed here.
 
+Per pixel, a packet's pieces cost more than the one ball they replaced: its
+quad is 1.5 to 7.5 times the ball's, and each pixel may try up to
+`MATTER_LOOK.BITS` pieces. The fragment keeps that near the ball's cost in
+four ways, none of which changes a pixel: the pixel's ray is set up at the
+quad's corners (`Out.eye`, `Out.ray`, linear across the screen) and the
+clump's axes once a packet (`Out.ex`, `Out.ez`); pixels off the quad's ball
+leave before any piece is tried (near the eye the quad is the whole screen); a
+burst of drops is tested against its hull first (the ball is mostly empty
+beside a long burst); and each piece's own ball is tried before its ellipsoid.
+A drop reads one probe fetch for its three directions. Counted on the CPU
+(operations per pixel over the real piece layout), close packets cost about a
+third of what the first pieces draw did, and still two to four times the old
+ball. **Counted, not measured**: one profiler run with matter flying close is
+owed. If that is too much, `BITS` is the lever (the loop is linear in it).
+
 ## Evidence / outstanding gate
 
 - `node --test tools/v2/particle-render-check.mjs`:9 CPU tests for record/payload

@@ -236,19 +236,29 @@ fn particleProbe(t: texture_3d<f32>, p: vec3f) -> vec4f {
   let q = clamp(p / PARTICLE_BRICK, vec3f(0.5), B - 0.5);
   return textureSampleLevel(t, linearClamp, q / B, 0.0);
 }
-fn particleGI(p: vec3f, n: vec3f) -> vec3f {
+// The probe a surface at p facing n reads (GI_OFFSET out along n), fetched once: its four bands, lit from any
+// direction after (particleProbeLight). A drop reads three directions of one fetch, not three fetches.
+fn particleProbeAt(p: vec3f, n: vec3f) -> LmProbe {
   let at = p + n * GI_OFFSET;
   // L's probe cascades at the world point (lightLookup.js lmProbeAt: light.js probeAt), the open sky past them
   if (P.light == PARTICLE_WORLD) {
     LM = LC;
-    let g = lmProbeAt(at + P.origin, particleGI0, particleGI1, particleGI2, particleGI3, linearClamp, FU.skyUp, FU.ground);
-    return lmIrradiance(g, n) + FU.caveAmbient;
+    return lmProbeAt(at + P.origin, particleGI0, particleGI1, particleGI2, particleGI3, linearClamp, FU.skyUp, FU.ground);
   }
-  let c0 = particleProbe(particleGI0, at).rgb; let cx = particleProbe(particleGI1, at).rgb;
-  let cy = particleProbe(particleGI2, at).rgb; let cz = particleProbe(particleGI3, at).rgb;
-  return max(SH_Y0 * c0 + SH_COS1 * SH_Y1 * (cx * n.x + cy * n.y + cz * n.z), vec3f(0.0)) + FU.caveAmbient;
+  return LmProbe(particleProbe(particleGI0, at), particleProbe(particleGI1, at), particleProbe(particleGI2, at), particleProbe(particleGI3, at));
 }
-// The light arriving at p from around direction d (grid and world): the bound light's probes, else the open sky's
+fn particleProbeLight(g: LmProbe, d: vec3f) -> vec3f {
+  if (P.light == PARTICLE_WORLD) { return lmIrradiance(g, d) + FU.caveAmbient; }
+  return max(SH_Y0 * g.c0.rgb + SH_COS1 * SH_Y1 * (g.cx.rgb * d.x + g.cy.rgb * d.y + g.cz.rgb * d.z), vec3f(0.0)) + FU.caveAmbient;
+}
+fn particleGI(p: vec3f, n: vec3f) -> vec3f { return particleProbeLight(particleProbeAt(p, n), n); }
+// The light arriving from around direction d (grid and world) where the probe g was fetched: the bound light's
+// probes, else the open sky's (g unread)
+fn particleEnvOf(g: LmProbe, dGrid: vec3f, dWorld: vec3f) -> vec3f {
+  if (P.light != 0u) { return particleProbeLight(g, dGrid); }
+  return mix(FU.ground, FU.skyUp, dWorld.y * 0.5 + 0.5) + FU.caveAmbient;
+}
+// ...at p, fetching its probe
 fn particleEnv(p: vec3f, dGrid: vec3f, dWorld: vec3f) -> vec3f {
   if (P.light != 0u) { return particleGI(p, dGrid); }
   return mix(FU.ground, FU.skyUp, dWorld.y * 0.5 + 0.5) + FU.caveAmbient;
@@ -356,6 +366,11 @@ fn hash3(word: u32) -> vec3f {
   let a = particleHash(word); let b = particleHash(a ^ 0x9e3779b9u); let c = particleHash(b ^ 0x85ebca6bu);
   return vec3f(f32(a >> 8u), f32(b >> 8u), f32(c >> 8u)) / 16777216.0;
 }
+// Three values in [0, 1) of one hash's bits (11, 11 and 10 of them): what places a piece, at every pixel of its packet.
+fn hashBits(word: u32) -> vec3f {
+  let x = particleHash(word);
+  return vec3f(f32(x >> 21u), f32((x >> 10u) & 2047u), f32(x & 1023u)) / vec3f(2048.0, 2048.0, 1024.0);
+}
 // A piece's even share: its radius over the packet's equal-volume radius, with n pieces shown.
 fn bitSize(shape: u32, n: i32) -> f32 { return pow(select(1.0, GRIT_FILL, shape == SHAPE_GRIT) / f32(n), 1.0 / 3.0); }
 // Its half-axes (unit volume): a drop's long one along the flight (local z).
@@ -378,7 +393,8 @@ fn clumpBound(shape: u32, n: i32, stretch: f32) -> f32 {
 // The fragment's side: the packet's frame, the nearest piece along the ray, a gas puff.
 const matterFragmentWGSL = /* wgsl */ `
 // The clump's axes in the grid (columns): a burst of drops along its flight; clods and shards about an axis
-// of their own, turning as they fly (by the distance flown: still when the simulation is).
+// of their own, turning as they fly (by the distance flown: still when the simulation is). The vertex stage's
+// (Out.ex, Out.ez): once a packet, not at every pixel of it.
 fn clumpFrame(o: Out, shape: u32) -> mat3x3f {
   var ez = vec3f(0.0, 1.0, 0.0);
   var spin = 0.0;
@@ -401,32 +417,59 @@ fn clumpFrame(o: Out, shape: u32) -> mat3x3f {
 // piece; tone: the piece's own value in [0, 1)
 struct Bit { t: f32, normal: vec3f, chord: f32, tone: f32 }
 fn clumpHit(o: Out, eye: vec3f, direction: vec3f) -> Bit {
+  // Nothing of the packet lies outside its quad's ball (clumpBound). Near the eye the quad is the whole screen:
+  // the pixels off the ball leave here, before any piece is tried. (The ray's offset from the centre, not
+  // |c|^2 - along^2: that difference loses a far packet's size to rounding.)
+  let toCenter = o.center - eye;
+  let off = toCenter - dot(toCenter, direction) * direction;
+  let miss = Bit(-1.0, vec3f(0.0, 1.0, 0.0), 0.0, 0.5);
+  if (dot(off, off) >= o.radius * o.radius) { return miss; }
   let shape = shapeOf(o.id);
-  let frame = clumpFrame(o, shape);
+  let frame = mat3x3f(o.ex, cross(o.ez, o.ex), o.ez);
   let n = i32(o.bits);
   let stretch = o.shape.x;
   let r0 = o.shape.y;
   let ro = (eye - o.center) * frame;
+  // (a unit vector still: the frame only turns it)
   let rd = direction * frame;
   let size = r0 * bitSize(shape, n);
   let axes = bitAxes(shape, stretch);
+  let longest = max(axes.x, max(axes.y, axes.z));
   let spread = r0 * bitSpread(shape, stretch);
+  // A burst of drops is long along its flight, and its ball mostly empty beside it. Every drop lies in the
+  // ellipsoid its centres fill (spread) grown by the largest drop over it: a drop's half-axes are at most fit of
+  // the spread's, axis by axis, so the whole burst is inside (1 + fit) of it. Seen side on, half the ball's pixels.
+  if (shape == SHAPE_DROP && n > 1) {
+    let most = SIZE_MAX * size * axes;
+    let fit = max(most.x / spread.x, most.z / spread.z);
+    let hull = spread * (1.0 + fit);
+    let roHull = ro / hull;
+    let rdHull = rd / hull;
+    let offHull = roHull - (dot(roHull, rdHull) / dot(rdHull, rdHull)) * rdHull;
+    if (dot(offHull, offHull) >= 1.0) { return miss; }
+  }
   var best = -1.0;
   var bestUnit = vec3f(0.0);
   var bestRadii = vec3f(1.0);
   var bestChord = 0.0;
   var bestTone = 0.5;
   for (var i = 0; i < n; i++) {
-    let h = hash3(o.stableId * 8u + u32(i));
+    let h = hashBits(o.stableId * 8u + u32(i));
     // the first piece at the packet's own place: the one a far packet keeps
     var c = vec3f(0.0);
     if (i > 0) { let u = h * 2.0 - 1.0; c = u / max(length(u), 1.0) * spread; }
     let tone = fract(h.x * 7.31 + h.y * 3.17);
+    let bitScale = size * mix(SIZE_MIN, SIZE_MAX, tone);
+    // the piece's own ball first: most of a clump's pieces lie off any one pixel's ray
+    let toBit = c - ro;
+    let offBit = toBit - dot(toBit, rd) * rd;
+    let reach = bitScale * longest;
+    if (dot(offBit, offBit) >= reach * reach) { continue; }
     var radii = axes;
     if (shape != SHAPE_DROP) {
       if (i % 3 == 1) { radii = axes.yzx; } else if (i % 3 == 2) { radii = axes.zxy; }
     }
-    radii *= size * mix(SIZE_MIN, SIZE_MAX, tone);
+    radii *= bitScale;
     let q = (ro - c) / radii;
     let d = rd / radii;
     let a = dot(d, d);
@@ -533,7 +576,16 @@ struct Out {
   @location(7) @interpolate(flat) vel: vec3f,      // velocity, cells per V1 step (the data views' B)
   @location(8) @interpolate(flat) half: f32,       // half the side of its equal-volume cube (blocky views)
   @location(9) @interpolate(flat) bits: u32,       // the pieces it shows (matterShapeWGSL)
-  @location(10) @interpolate(flat) shape: vec2f,   // a drop's stretch along its flight; its equal-volume radius, cells`}
+  @location(10) @interpolate(flat) shape: vec2f,   // a drop's stretch along its flight; its equal-volume radius, cells
+  @location(11) @interpolate(flat) ex: vec3f,      // its clump's axes in the grid (clumpFrame's first and third columns)
+  @location(12) @interpolate(flat) ez: vec3f,`}
+  // The pixel's ray in the grid, set up at the quad's corners, not at each of its pixels: the eye, and the far
+  // plane's point through the pixel (homogeneous, so it is linear across the screen: divided at the pixel)
+  @location(13) @interpolate(flat) eye: vec3f,
+  @location(14) @interpolate(linear) ray: vec4f,
+}
+fn cornerRay(position: vec4f) -> vec4f {
+  return P.inverseModel * (FU.invViewProj * vec4f(position.xy / position.w, 1.0, 1.0));
 }
 @vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> Out {
   var o: Out; o.position = vec4f(2.0,2.0,2.0,1.0);
@@ -591,27 +643,28 @@ struct Out {
     }
     o.bits = u32(n); o.shape = vec2f(stretch, r0);
     o.radius = r0 * clumpBound(shape, n, stretch);
+    let frame = clumpFrame(o, shape);
+    o.ex = frame[0]; o.ez = frame[2];
   }`}
   let bound = o.radius * P.scale;
   // Conservative screen rectangle when touching the eye/near plane. The fragment's
   // ray intersection handles the inside and clips actual surface depth.
+  o.eye = (P.inverseModel * vec4f(P.eye,1.0)).xyz;
   if (clip.w <= 2.0 * bound || distance <= bound) {
-    o.position = vec4f(uv,0.0,1.0); return o;
+    o.position = vec4f(uv,0.0,1.0); o.ray = cornerRay(o.position); return o;
   }
   let forward = towardEye / distance;
   let axis = select(vec3f(0.0,1.0,0.0),vec3f(1.0,0.0,0.0),abs(forward.y)>0.95);
   let right = normalize(cross(axis,forward)); let up = cross(forward,right);
   let extent = bound * distance / sqrt(distance * distance - bound * bound);
   o.position = FU.viewProj * vec4f(centerWorld + (right * uv.x + up * uv.y) * extent,1.0);
+  o.ray = cornerRay(o.position);
   return o;
 }
 struct Surface { @location(0) color: vec4f, @builtin(frag_depth) depth: f32 }${rays ? '' : blockyFragmentWGSL + matterFragmentWGSL}
 @fragment fn fs(o: Out) -> Surface {
-  let ndc = vec2f(o.position.x / P.viewport.x * 2.0 - 1.0, 1.0 - o.position.y / P.viewport.y * 2.0);
-  let farH = FU.invViewProj * vec4f(ndc,1.0,1.0);
-  let eye = (P.inverseModel * vec4f(P.eye,1.0)).xyz;
-  let farPoint = (P.inverseModel * vec4f(farH.xyz / farH.w,1.0)).xyz;
-  let direction = normalize(farPoint - eye);
+  let eye = o.eye;
+  let direction = normalize(o.ray.xyz / o.ray.w - eye);
   ${rays ? `
   let oc = eye - o.center; let b = dot(oc,direction);
   let d = b*b - dot(oc,oc) + o.radius*o.radius;
@@ -667,7 +720,10 @@ struct Surface { @location(0) color: vec4f, @builtin(frag_depth) depth: f32 }${r
   var specular = fresnel * pow(max(dot(normal,halfVector),0.0),specPower) * (specPower+2.0)/8.0;
   // the volume's light where it is bound (particleLightWGSL: the sun's map and the clouds, the GI probes), in grid space
   let light = FU.sunCol * FU.sunExt * max(dot(normal,sun),0.0) * particleSun(hit, gridNormal);
-  let ambient = particleEnv(hit, gridNormal, normal);
+  // (one probe fetch a pixel: a drop's mirror and what shows through it read the same four bands)
+  var probe: LmProbe;
+  if (P.light != 0u) { probe = particleProbeAt(hit, gridNormal); }
+  let ambient = particleEnvOf(probe, gridNormal, normal);
   var diffuse = alb.rgb * (1.0-metal);
   // clod to clod, a little lighter or darker (the grain of loose matter)
   if (rclass == ${R.OPAQUE}u) { diffuse *= mix(1.0 - GRIT_TONE, 1.0 + GRIT_TONE, bit.tone); }
@@ -687,8 +743,8 @@ struct Surface { @location(0) color: vec4f, @builtin(frag_depth) depth: f32 }${r
     var bent = refract(-view, normal, 1.0 / optics.w);
     if (dot(bent, bent) < 1e-6) { bent = -view; }
     let toGrid = P.inverseModel;
-    let mirror = particleEnv(hit, normalize((toGrid * vec4f(mirrored,0.0)).xyz), mirrored);
-    let through = mix(particleEnv(hit, normalize((toGrid * vec4f(bent,0.0)).xyz), bent), ambient, DROP_LENS) * transmission;
+    let mirror = particleEnvOf(probe, normalize((toGrid * vec4f(mirrored,0.0)).xyz), mirrored);
+    let through = mix(particleEnvOf(probe, normalize((toGrid * vec4f(bent,0.0)).xyz), bent), ambient, DROP_LENS) * transmission;
     let own = max(vec3f(DROP_TINT), vec3f(1.0) - transmission);
     color = mix(mix(through, diffuse*(ambient+light), own), mirror, fresnel) + specular*light;
   }

@@ -72,7 +72,9 @@ test('the matter draw lights its pieces with the Box volume\'s map and GI where 
   const wgsl = nativeParticleWGSL(false);
   // lighting.js hitLight: the sun through the map (and the clouds), the GI probe GI_OFFSET out along the normal
   assert.match(wgsl, /let light = FU\.sunCol \* FU\.sunExt \* max\(dot\(normal,sun\),0\.0\) \* particleSun\(hit, gridNormal\);/);
-  assert.match(wgsl, /let ambient = particleEnv\(hit, gridNormal, normal\);/);
+  // (one probe fetch a pixel, lit from the normal's side: a drop's mirror and what shows through it read the same fetch)
+  assert.match(wgsl, /if \(P\.light != 0u\) \{ probe = particleProbeAt\(hit, gridNormal\); \}\s+let ambient = particleEnvOf\(probe, gridNormal, normal\);/);
+  assert.match(wgsl, /if \(P\.light != 0u\) \{ return particleProbeLight\(g, dGrid\); \}\s+return mix\(FU\.ground, FU\.skyUp, dWorld\.y \* 0\.5 \+ 0\.5\) \+ FU\.caveAmbient;/);
   assert.match(wgsl, /if \(P\.light != 0u\) \{ return particleGI\(p, dGrid\); \}\s+return mix\(FU\.ground, FU\.skyUp, dWorld\.y \* 0\.5 \+ 0\.5\) \+ FU\.caveAmbient;/);
   assert.match(wgsl, /let cloud = cloudShadow\(hp \+ P\.origin\);/);
   assert.doesNotMatch(nativeParticleWGSL(true), /particleSun|particleGI/, 'rays glow, unlit, as V1\'s sprites');
