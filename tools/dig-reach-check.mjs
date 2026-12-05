@@ -2,7 +2,7 @@
 // node tools/dig-reach-check.mjs
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import { digger, BLOCK, biteSize, biteCells, resizeBite, wheelBite, bitesByWheel, biteStatus, blockMin, biteBox, boxCells } from '../src/pov/tools/dig.js';
+import { digger, BLOCK, DIG, BUILD, biteSize, biteCells, resizeBite, wheelBite, bitesByWheel, biteStatus, blockMin, biteBox, boxCells } from '../src/pov/tools/dig.js';
 import { BITE_MIN, BITE_MAX, BITE_NOTCHES, biteLabel } from '../src/pov/constants.js';
 import { E } from '../src/elements.js';
 import { holdFor } from '../src/pov/holds.js';
@@ -192,7 +192,7 @@ for (let face = 0; face < 6; face++) {
   assert.equal(biteSize(), BLOCK, "an NPC's wheel and a still wheel change nothing");
   wheelBite(env, { wheelTurn: 1 });
   assert.ok(Math.abs(biteSize() - (BLOCK - notch)) < NEAR, 'a notch toward you: a notch smaller');
-  assert.deepEqual(said.at(-1), [`Dig and build size: ${biteLabel(BLOCK - notch)}`, null]);
+  assert.deepEqual(said.at(-1), [`Dig size: ${biteLabel(BLOCK - notch)}`, null]);
   assert.equal(biteStatus(env, 'SAND ×12'), `SAND ×12 · ${biteLabel(BLOCK - notch)}`);
   assert.equal(biteStatus(env, null), biteLabel(BLOCK - notch));
   assert.equal(biteStatus(npc, 'SAND ×12'), 'SAND ×12');
@@ -201,7 +201,7 @@ for (let face = 0; face < 6; face++) {
   assert.equal(said.at(-1)[1], 'notice', 'the same notice takes the new size');
   wheelBite(env, { wheelTurn: BITE_NOTCHES });
   assert.equal(biteSize(), BITE_MIN, 'it stops at one cell');
-  assert.equal(said.at(-1)[0], `Dig and build size: ${biteLabel(BITE_MIN)}`);
+  assert.equal(said.at(-1)[0], `Dig size: ${biteLabel(BITE_MIN)}`);
   const n = said.length;
   wheelBite(env, { wheelTurn: 1 });
   assert.equal(said.length, n, 'at one cell a notch smaller says nothing');
@@ -210,6 +210,19 @@ for (let face = 0; face < 6; face++) {
   assert.equal(biteStatus(env, 'SAND ×12'), 'SAND ×12');
   for (let i = 0; i < BITE_NOTCHES; i++) wheelBite(env, { wheelTurn: 1 });
   assert.equal(biteSize(), BITE_MIN, 'and the notches down on one cell exactly');
+  // the trowel's size is its own: the dig's wheel leaves it, and its wheel leaves the dig's
+  assert.equal(biteSize(null, BUILD), BLOCK, 'sizing the dig left the build size at the block');
+  assert.equal(biteStatus(env, 'SAND ×12', BUILD), 'SAND ×12');
+  wheelBite(env, { wheelTurn: 2 }, BUILD);
+  assert.ok(Math.abs(biteSize(null, BUILD) - (BLOCK - 2 * notch)) < NEAR);
+  assert.deepEqual(said.at(-1), [`Build size: ${biteLabel(BLOCK - 2 * notch)}`, null], 'its own notice');
+  assert.equal(biteStatus(env, 'SAND ×12', BUILD), `SAND ×12 · ${biteLabel(BLOCK - 2 * notch)}`);
+  assert.equal(biteSize(null, DIG), BITE_MIN, 'sizing the build left the dig size');
+  assert.equal(biteCells(), 1, 'a throw is a dig bite, not a build block');
+  assert.equal(biteSize('npc', BUILD), BLOCK);
+  wheelBite(npc, { wheelTurn: 1 }, BUILD);
+  wheelBite(env, { wheelTurn: -BITE_NOTCHES }, BUILD);
+  assert.equal(biteSize(null, BUILD), BLOCK);
   wheelBite(env, { wheelTurn: -BITE_NOTCHES });
   assert.equal(biteSize(), BLOCK, 'back at the default for the checks below');
   assert.deepEqual([BITE_MIN, 1.5, BLOCK].map(biteLabel), ['0.3 m', '0.45 m', '0.9 m']);

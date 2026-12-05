@@ -52,9 +52,8 @@ export { BLOCK };                    // cells a side (0.9 m at 30 cm cells: Mine
 // Valheim's hammer and Satisfactory's build gun do (and the physgun here while
 // it holds something); the number keys switch tools from it. (The user's pick,
 // 2026-11-22, over [ and ] and a mode key: "would scroll make any sense?")
-// One size for every tool that digs or builds (the shovel and its throw, the
-// pickaxe, the jackhammer, the trowel), so a hole dug at a size is filled by a
-// block of that size.
+// One size for every tool that digs (the shovel and its throw, the pickaxe,
+// the jackhammer), and the trowel's own for what it builds (below).
 //   - At the block (the default) a bite is the lattice's, as above.
 //   - Smaller, it is a box of that side on the crosshair: across the aimed face
 //     it is centred where you look (free of the lattice, so it goes exactly
@@ -69,18 +68,24 @@ export { BLOCK };                    // cells a side (0.9 m at 30 cm cells: Mine
 // lattice, and an NPC's tools always take the block (brain.js plans in blocks).
 const BITE_NOTCH = (BITE_MAX - BITE_MIN) / BITE_NOTCHES;   // cells a wheel notch
 const BITE_SNAP = BITE_NOTCH / 2;    // cells: this near an end of the range the size is the end (the block is a detent: a smooth wheel lands on it, and sums of notches do)
-let playerBite = BLOCK;              // cells: the player's chosen size
+// The digging tools share one size and the trowel keeps its own (the user,
+// 2026-12-04: "what about dig size vs placeing size"): the wheel sizes the dig
+// with a digging tool in hand and the block with the trowel, so a fine dig
+// doesn't shrink what you build, nor the other way round.
+export const DIG = 'dig', BUILD = 'build';   // what a size is for
+const playerBite = { [DIG]: BLOCK, [BUILD]: BLOCK };   // cells: the player's chosen sizes
+const SIZE_NAME = { [DIG]: 'Dig size', [BUILD]: 'Build size' };   // in the notice that reads it out
 // the bite size of `owner`'s tools (null: the player's)
-export const biteSize = (owner = null) => (owner == null ? playerBite : BLOCK);
+export const biteSize = (owner = null, use = DIG) => (owner == null ? playerBite[use] : BLOCK);
 // cells in a bite of `owner`'s size (the shovel's throw)
 export const biteCells = (owner = null) => Math.max(1, Math.round(biteSize(owner) ** 3));
-// Grow the player's bite by `by` cells (negative: shrink). Returns the new size, or null at an end of the range.
-export function resizeBite(by) {
-  let next = Math.max(BITE_MIN, Math.min(BITE_MAX, playerBite + by));
+// Grow the player's dig (or build) size by `by` cells (negative: shrink). Returns the new size, or null at an end of the range.
+export function resizeBite(by, use = DIG) {
+  let next = Math.max(BITE_MIN, Math.min(BITE_MAX, playerBite[use] + by));
   if (BITE_MAX - next < BITE_SNAP) next = BITE_MAX;
   else if (next - BITE_MIN < BITE_SNAP) next = BITE_MIN;
-  if (next === playerBite) return null;
-  playerBite = next;
+  if (next === playerBite[use]) return null;
+  playerBite[use] = next;
   return next;
 }
 // A dig or build tool's wheel (the tool contract's wantsWheel and wheelUse): the player's tools take it, to size the bite.
@@ -88,15 +93,15 @@ export const WHEEL_USE = 'size';     // what the wheel does with these in hand (
 export const bitesByWheel = (env) => env.owner == null;
 // Once a frame from the tool's update (ctx.wheelTurn: notches and parts of one, + rolled toward you):
 // away from you is bigger, toward you smaller, as far as the wheel turned.
-let sizeToast = null;                // the one notice that reads the size out while it changes
-export function wheelBite(env, ctx) {
+const sizeToast = { [DIG]: null, [BUILD]: null };   // the one notice that reads a size out while it changes
+export function wheelBite(env, ctx, use = DIG) {
   if (!ctx.wheelTurn || !bitesByWheel(env)) return;
-  const s = resizeBite(-ctx.wheelTurn * BITE_NOTCH);
-  if (s != null) sizeToast = env.feedback?.toast?.(`Dig and build size: ${biteLabel(s)}`, { replace: sizeToast }) ?? null;
+  const s = resizeBite(-ctx.wheelTurn * BITE_NOTCH, use);
+  if (s != null) sizeToast[use] = env.feedback?.toast?.(`${SIZE_NAME[use]}: ${biteLabel(s)}`, { replace: sizeToast[use] }) ?? null;
 }
 // A dig or build tool's status with a finer size marked ('SAND ×12 · 0.45 m'); the block, the default, says nothing.
-export function biteStatus(env, status) {
-  const s = biteSize(env.owner);
+export function biteStatus(env, status, use = DIG) {
+  const s = biteSize(env.owner, use);
   return s === BLOCK ? status : [status, biteLabel(s)].filter(Boolean).join(' · ');
 }
 
