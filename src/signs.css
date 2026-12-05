@@ -111,6 +111,14 @@
 .tpt-sign.is-collapsed .tpt-sign-stem { opacity: 0; pointer-events: none; }
 .tpt-sign.is-collapsed .tpt-sign-dot { pointer-events: auto; cursor: pointer; }
 
+/* an unseen plate has nothing to blur: its backdrop filter goes with it (whether the browser skips the
+   filter of a plate at opacity 0 by itself is not something to count on) */
+.tpt-sign.is-occluded .tpt-sign-plate,
+.tpt-sign.is-collapsed .tpt-sign-plate {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
 /* editing */
 .tpt-sign-edit,
 .tpt-sign-hint { display: none; }

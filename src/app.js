@@ -76,6 +76,7 @@ import { cloudShift } from './shaders/gfx/clouds.js';
 import { DETAIL, settingKey, detailDefaults, detailRows, detailDefines, normalizeDetail } from './gfx/detail.js';
 import { createColdShaderGuard } from './gfx/coldShader.js';
 import { createGpuLossTracker, failureKind, lossDetails, recordFrameError, lastFrameError } from './gfx/gpuLoss.js';
+import { createSlowViewLog } from './gfx/slowViews.js';
 import { createPost, createAutoResolution, UPSCALE, UPSCALE_FLOOR } from './gfx/post.js';
 import { canPostFrame } from './gfx/postFrames.js';
 import { sprintBlurStep } from './gfx/sprintBlur.js';
@@ -2719,6 +2720,7 @@ let animTime = 0;   // s the simulation has run: the scene's own animations (per
 // restart the count).
 let fps = null, fpsFrames = 0, fpsTime = 0, presentedSeen = 0, loopSlept = false;
 let stepTime = 0, stepCount = 0, stepRate = 0;
+let shownDt = 0;   // s of ticks since the last presented frame (the slow-view record's interval)
 // Render on demand (gfx/pacing.js). The derived passes settle once the slowest
 // field EMA and the GI blend (each probe is traced every other frame) have
 // converged; the view once TAA's history has (upscaled, it accumulates for
@@ -2746,9 +2748,17 @@ const FPS_WINDOW = 0.5;  // s over which the fps readout averages
 // The HUD's fps and the profiler's steps/s, once a counted tick. resting: a presentable tick that drew
 // nothing (the view settled); frameDt: s since the last counted tick, a hidden tab's time left out
 // (clock.connect). Draw and step rates are separate.
-function countHudRates(resting, frameDt, dt, legacyStepped) {
+function countHudRates(resting, frameDt, dt, legacyStepped, cpuMs) {
   const presented = presenter.frames - presentedSeen;
   presentedSeen = presenter.frames;
+  // The slow-view record's frame interval (gfx/slowViews.js): between presented frames, as the player sees
+  // them; a sleep or a settled view starts it over. (A test page's rates are its harness's: parked loops
+  // and preview caps are not slow views.)
+  if (!testMode) {
+    if (loopSlept || (!presented && resting)) { shownDt = 0; slowViews.frame(0); }
+    else if (presented) { slowViews.frame(1000 * (shownDt + frameDt) / presented, cpuMs, clock.getElapsed()); shownDt = 0; }
+    else shownDt += frameDt;
+  }
   // (the first tick after the loop slept: its frameDt is the sleep)
   if (!loopSlept && (presented || !resting)) { fpsFrames += presented; fpsTime += frameDt; }
   loopSlept = false;
@@ -2768,7 +2778,28 @@ gpu.timing.addFrameListener((f) => {
   const ms = f.coverage?.busyMs;
   if (ms != null) autoRes.gpu(f.frame, ms, clock.getElapsed());
   physicsGovernor.landed(f);
+  slowViews.landed(f);
 });
+// The slow-view record (gfx/slowViews.js): when the frame rate falls, what the frames cost and where the
+// player looked, kept across reloads (__app.slowViews). A picture's state:
+const slowEye = new THREE.Vector3(), slowDir = new THREE.Vector3(), slowInv = new THREE.Matrix4();
+const slowViews = createSlowViewLog({ state: () => {
+  slowEye.setFromMatrixPosition(camera.matrixWorld).applyMatrix4(slowInv.copy(volume.matrixWorld).invert());   // (the volume's cells)
+  camera.getWorldDirection(slowDir);
+  const plates = [...document.querySelectorAll('.tpt-sign')];   // (signs.js: the label plates, hidden ones included)
+  const mesh = worldView?.mesh;
+  return {
+    build: loadBuild, map: settings.preset, scene: settings.scene, size: settings.size, pov: !!pov?.active,
+    eye: slowEye.toArray().map((v) => Math.round(v * 10) / 10), dir: slowDir.toArray().map((v) => Math.round(v * 1000) / 1000),
+    renderSize: post.inSize ? [...post.inSize] : null, autoScale: autoRes.scale, upscale: settings.upscale,
+    physics: { budgetMs: physicsGovernor.budget, drawMs: physicsGovernor.drawMs, stages: physicsGovernor.costs,
+      ticksPerSec: stepRate / LEGACY_STEPS_PER_TICK },
+    mesh: mesh ? { drawnChunks: mesh.stats.drawnChunks, resident: mesh.resident, dirty: mesh.dirtyCount } : null,
+    plates: { shown: plates.filter((e) => e.style.display !== 'none').length,
+      hidden: plates.filter((e) => e.classList.contains('is-occluded')).length,
+      crowded: !!document.querySelector('.tpt-signs.is-crowded') },
+  };
+} });
 post.onRead = wakeLoop;   // an eye-adaptation reading landed: the view may have more adapting to do
 
 // Screenshots: the canvas, read in the task that submitted its frame (the
@@ -3267,6 +3298,7 @@ const canvasRect = () => (canvasRectSeen ??= canvas.getBoundingClientRect());
 // whether the loop should go on (false: nothing to do until something wakes it).
 function tick(now, renderOnly = false) {
   if (graphicsFailure) throw graphicsFailure;
+  const tickStart = performance.now();   // (the slow-view record's CPU time: gfx/slowViews.js)
   // A terrain handoff drains GPU snapshots/restores, but no state writer may
   // run meanwhile (paused alone still allows tools, scripts and stepOnce).
   renderOnly ||= !!ctx.descent?.terrainPending || checkpointRestoring();
@@ -3498,7 +3530,7 @@ function tick(now, renderOnly = false) {
     prof.phase('other');
   }
   // The HUD's rates
-  if (!renderOnly) countHudRates(present && !runView, frameDt, dt, legacyStepped);
+  if (!renderOnly) countHudRates(present && !runView, frameDt, dt, legacyStepped, performance.now() - tickStart);
   // a frame that drew the view at TAA measures what rendering costs: its GPU time (as it lands) steers the scale
   if (!renderOnly && renderedLast && post.settings.taa) autoRes.drawn(gpu.frameNo + 1);
   gpu.endFrame();   // this tick's command buffer, if it recorded anything (B3)
@@ -3748,6 +3780,7 @@ try {
     get worldLight() { return worldLit() ? worldView.light : null; },   // L, on frames it lights alone (worldLit)
     get lastGpuFailure() { return gpuLoss.last; },   // the last GPU failure's report, kept across reloads (gfx/gpuLoss.js)
     get lastFrameError() { return lastFrameError(); },   // the last uncaught frame error's report, kept across reloads (gfx/gpuLoss.js)
+    get slowViews() { return slowViews.records; },   // what slow views cost and where the player looked, kept across reloads (gfx/slowViews.js)
     // world mode: start the world over with the window at `origin` (world cells)
     worldLoad(origin) {
       if (graphicsFailure) throw graphicsFailure;
