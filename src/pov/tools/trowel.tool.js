@@ -7,7 +7,7 @@ import { viewmodelRig, HIT } from '../viewmodel.js';
 import { trigger, swing, toolDt } from './action.js';
 import { gear } from './catalog.js';
 import { createMaterialPicker } from './materialPicker.js';
-import { BUILD, boxCells, biteBox, biteSize, wheelBite, bitesByWheel, WHEEL_USE, biteStatus, markBite, clearMark, withSurface } from './dig.js';   // the shovel's and pickaxe's bite: the lattice's 0.9 m block (Minecraft's 1 m), or smaller on the crosshair (the wheel)
+import { boxCells, biteBox, biteSize, wheelBite, bitesByWheel, WHEEL_USE, biteStatus, markBite, clearMark, withSurface } from './dig.js';   // the shovel's and pickaxe's bite: the lattice's 0.9 m block (Minecraft's 1 m), or smaller on the crosshair (the wheel)
 
 // Trowel: builds with what the shovel dug up. Left-click sets a block
 // of the chosen material from the pack (transfer.js) against the face you aim
@@ -16,7 +16,7 @@ import { BUILD, boxCells, biteBox, biteSize, wheelBite, bitesByWheel, WHEEL_USE,
 // Blocks are Minecraft's: a 1 m cube (BLOCK cells a side) on a fixed lattice
 // so a block set on top of another lines up with it, placed at Minecraft's
 // right-click rate (4 ticks), and never inside your own body. Sized down with
-// the wheel (dig.js biteSize: any size to one cell; its own, apart from the digging tools') a block leaves the lattice
+// the wheel (dig.js biteSize: any size to one cell) a block leaves the lattice
 // and sits against the face where the crosshair is. Where it would go is
 // outlined on the surface, as a dig's bite is (dig.js markBite). They are the
 // pack's own cells, put back exactly (element, temperature, life), and from
@@ -70,7 +70,7 @@ export default {
     });
 
     // the block against the aimed face (dig.js biteBox: the lattice's, or the wheel's size on the crosshair)
-    const blockAt = (ctx, aim) => biteBox(aim.cell, aim.face, biteSize(env.owner, BUILD), ctx.eye, ctx.dir, true);
+    const blockAt = (ctx, aim) => biteBox(aim.cell, aim.face, biteSize(env.owner), ctx.eye, ctx.dir, true);
     // its outline on the surface it would stand on: the player's only (an NPC's is unseen)
     let shown = false;
     function show(ctx) {
@@ -97,7 +97,7 @@ export default {
       const p = transfer.put(load, { cells: inGrid, max: inGrid.length, id });
       if (!p) return false;
       const point = lo.clone().add(hi).multiplyScalar(0.5);
-      lastBlock = { min: min.clone(), max: max.clone(), size: biteSize(env.owner, BUILD), id, landed: null };
+      lastBlock = { min: min.clone(), max: max.clone(), size: biteSize(env.owner), id, landed: null };
       const block = lastBlock;
       p.then((landed) => {
         block.landed = landed;
@@ -112,7 +112,7 @@ export default {
         hand.visible = true;
         rig.update(ctx);
         picker?.setVisible(true);
-        if (!picker?.open) wheelBite(env, ctx, BUILD);
+        if (!picker?.open) wheelBite(env, ctx);
         show(ctx);
         if (picker?.open) return;
         if (button.ready(ctx) && place(ctx)) { button.fire(); pose.start(true); }
@@ -130,7 +130,7 @@ export default {
       deselect() { picker?.setVisible(false); hand.visible = false; button.reset(); next.reset(); pose.stop(); if (shown) { clearMark(); shown = false; } },
       status() {
         const mat = material();
-        return biteStatus(env, mat ? `${ELEMENTS[mat[0]].abbr} ×${mat[1]}` : null, BUILD);
+        return biteStatus(env, mat ? `${ELEMENTS[mat[0]].abbr} ×${mat[1]}` : null);
       },
       readout() {
         const mat = material();
